@@ -39,13 +39,13 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 class EngineerService : Service(), TextToSpeech.OnInitListener {
-
     companion object {
         const val ACTION_START = "com.raceengineer.START"
         const val ACTION_STOP = "com.raceengineer.STOP"
@@ -53,7 +53,6 @@ class EngineerService : Service(), TextToSpeech.OnInitListener {
         const val EXTRA_DATA = "data"
         private const val CHANNEL = "engineer"
         private const val MAX_SIDE = 1400
-
         @Volatile var running = false
         private val logBuf = ArrayList<String>()
         @Volatile var listener: ((String) -> Unit)? = null
@@ -64,13 +63,10 @@ class EngineerService : Service(), TextToSpeech.OnInitListener {
             listener?.invoke(logText())
         }
 
-        private const val PROACTIVE = """
-CLIENT MODE. You run inside an Android app that sends you a screen capture automatically every few seconds. The driver rarely speaks, and his silence never means there is nothing to say. Each message that starts with "Screen update" is an automatic check, not the driver talking. Speak on your own whenever your rules say something matters, for example car damage, a new lap with a relevant change, tyre life crossing 65, 45 or 40 percent, a pit window, a position or gap change that matters, a weather change, or a strategy call. Do not repeat information that has not changed and do not repeat what you already said. If nothing matters right now, reply with exactly the single word SILENT and nothing else. A message that starts with "Driver said" is the driver speaking over the radio: always answer it. Output plain spoken text only, no markdown, no lists, no symbols. Say the opening line "Engineer online. Which driver are you racing as?" only in the first message of the session, and if the session notes below already name the driver, treat that as his answer, confirm the abbreviation in a few words and continue with the session start rules instead of asking again.
-"""
+        private const val PROACTIVE = """CLIENT MODE. You run inside an Android app that sends you a screen capture automatically every few seconds. The driver rarely speaks, and his silence never means there is nothing to say. Each message that starts with "Screen update" is an automatic check, not the driver talking. Speak on your own whenever your rules say something matters, for example car damage, a new lap with a relevant change, tyre life crossing 65, 45 or 40 percent, a pit window, a position or gap change that matters, a weather change, or a strategy call. Do not repeat information that has not changed and do not repeat what you already said. If nothing matters right now, reply with exactly the single word SILENT and nothing else. A message that starts with "Driver said" is the driver speaking over the radio: always answer it. Output plain spoken text only, no markdown, no lists, no symbols. Say the opening line "Engineer online. Which driver are you racing as?" only in the first message of the session, and if the session notes below already name the driver, treat that as his answer, confirm the abbreviation in a few words and continue with the session start rules instead of asking again."""
     }
 
     private class Entry(val idx: Int, val kind: Int, val user: String, val reply: String)
-
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mutex = Mutex()
@@ -87,17 +83,17 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
     @Volatile private var ttsReady = false
     @Volatile private var speaking = false
     @Volatile private var lastSpoken = 0L
+    @Volatile private var cooldownUntil = 0L
     private var audioFocus: AudioFocusRequest? = null
-
     private var recognizer: SpeechRecognizer? = null
     @Volatile private var stopped = false
 
-    private lateinit var client: ClaudeClient
+    private lateinit var client: GeminiClient
     private lateinit var basePrompt: String
     private var notes = ""
-    private var tickModel = "claude-haiku-5-5"
-    private var voiceModel = "claude-sonnet-5-5"
-    private var tickMs = 5000L
+    private var tickModel = Cfg.DEFAULT_TICK_MODEL
+    private var voiceModel = Cfg.DEFAULT_VOICE_MODEL
+    private var tickMs = 8000L
     private var gapMs = 6000L
     private var voiceOn = true
     private var listenWhileSpeaking = false
@@ -109,11 +105,15 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
         if (i?.action != ACTION_START || running) return START_NOT_STICKY
 
         val p = getSharedPreferences(Cfg.FILE, Context.MODE_PRIVATE)
-        client = ClaudeClient(p.getString(Cfg.KEY, "") ?: "")
+        client = GeminiClient(p.getString(Cfg.KEY, "") ?: "")
         notes = p.getString(Cfg.NOTES, "") ?: ""
-        tickModel = p.getString(Cfg.TICK_MODEL, tickModel) ?: tickModel
-        voiceModel = p.getString(Cfg.VOICE_MODEL, voiceModel) ?: voiceModel
-        tickMs = (p.getString(Cfg.TICK_SEC, "5")?.toDoubleOrNull() ?: 5.0).times(1000).toLong().coerceAtLeast(2000)
+        tickModel = p.getString(Cfg.TICK_MODEL, tickModel)?.takeIf {
+            it.isNotBlank() && !it.startsWith("claude-", ignoreCase = true)
+        } ?: Cfg.DEFAULT_TICK_MODEL
+        voiceModel = p.getString(Cfg.VOICE_MODEL, voiceModel)?.takeIf {
+            it.isNotBlank() && !it.startsWith("claude-", ignoreCase = true)
+        } ?: Cfg.DEFAULT_VOICE_MODEL
+        tickMs = (p.getString(Cfg.TICK_SEC, "8")?.toDoubleOrNull() ?: 8.0).times(1000).toLong().coerceAtLeast(3000)
         gapMs = (p.getString(Cfg.GAP_SEC, "6")?.toDoubleOrNull() ?: 6.0).times(1000).toLong().coerceAtLeast(0)
         voiceOn = p.getBoolean(Cfg.VOICE, true)
         listenWhileSpeaking = p.getBoolean(Cfg.LISTEN_SPEAK, false)
@@ -133,33 +133,33 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
 
         val mpm = getSystemService(MediaProjectionManager::class.java)
         projection = mpm.getMediaProjection(code, data)
+        if (projection == null) { stopSelf(); return START_NOT_STICKY }
         projection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { main.post { stopSelf() } }
         }, main)
-        setupCapture()
 
+        setupCapture()
         running = true
-        log("Started. Models: $tickModel / $voiceModel")
+        log("Started (Gemini). Models: $tickModel / $voiceModel")
         tts = TextToSpeech(this, this)
         if (micOk && voiceOn) maybeListen(0)
         scope.launch { loop() }
         return START_NOT_STICKY
     }
 
-    // ---------- capture ----------
     @Suppress("DEPRECATION")
     private fun screenSize(): Pair<Int, Int> {
         val dm = getSystemService(DisplayManager::class.java)
         val m = DisplayMetrics()
-        dm.getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(m)
-        dpi = m.densityDpi
-        return Pair(m.widthPixels, m.heightPixels)
+        dm.getDisplay(Display.DEFAULT_DISPLAY)?.getRealMetrics(m)
+        dpi = m.densityDpi.coerceAtLeast(160)
+        return Pair(m.widthPixels.coerceAtLeast(1), m.heightPixels.coerceAtLeast(1))
     }
 
     private fun setupCapture() {
         val (nw, nh) = screenSize(); w = nw; h = nh
         reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        vdisplay = projection!!.createVirtualDisplay(
+        vdisplay = projection?.createVirtualDisplay(
             "engineer", w, h, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader!!.surface, null, null
         )
@@ -183,13 +183,30 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
         val img = reader?.acquireLatestImage() ?: return lastFrame
         try {
             val pl = img.planes[0]
-            val rowPad = pl.rowStride - pl.pixelStride * img.width
-            val full = Bitmap.createBitmap(img.width + rowPad / pl.pixelStride, img.height, Bitmap.Config.ARGB_8888)
-            full.copyPixelsFromBuffer(pl.buffer)
-            val crop = Bitmap.createBitmap(full, 0, 0, img.width, img.height)
-            if (crop !== full) full.recycle()
+            val width = img.width
+            val height = img.height
+            val pixelStride = pl.pixelStride
+            val rowStride = pl.rowStride
+            val buffer = pl.buffer
+            val tightRowBytes = width * pixelStride
+            val crop = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            if (rowStride == tightRowBytes && buffer.remaining() >= tightRowBytes * height) {
+                crop.copyPixelsFromBuffer(buffer)
+            } else {
+                val tight = ByteArray(tightRowBytes * height)
+                val rowBuf = ByteArray(rowStride)
+                for (row in 0 until height) {
+                    val pos = row * rowStride
+                    if (pos >= buffer.limit()) break
+                    buffer.position(pos)
+                    val toRead = min(rowStride, buffer.remaining())
+                    buffer.get(rowBuf, 0, toRead)
+                    System.arraycopy(rowBuf, 0, tight, row * tightRowBytes, min(tightRowBytes, toRead))
+                }
+                crop.copyPixelsFromBuffer(ByteBuffer.wrap(tight))
+            }
             val s = min(1.0, MAX_SIDE.toDouble() / max(crop.width, crop.height))
-            val out = if (s < 1.0) Bitmap.createScaledBitmap(crop, (crop.width * s).toInt(), (crop.height * s).toInt(), true) else crop
+            val out = if (s < 1.0) Bitmap.createScaledBitmap(crop, (crop.width * s).toInt().coerceAtLeast(1), (crop.height * s).toInt().coerceAtLeast(1), true) else crop
             if (out !== crop) crop.recycle()
             lastFrame = out
             return out
@@ -210,18 +227,17 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
         return IntArray(px.size) { (Color.red(px[it]) + Color.green(px[it]) + Color.blue(px[it])) / 3 }
     }
 
-    // ---------- main loop ----------
     private suspend fun loop() {
         var lastSig: IntArray? = null
         var lastSent = 0L
-        delay(1500)
-        val first = grabFrame()
+        var first: Bitmap? = null
+        for (i in 0 until 8) { delay(250); first = grabFrame(); if (first != null) break }
         ask("Screen update. Session start. Open the session per your session start rules.", first, tickModel, 0)
         lastSent = System.currentTimeMillis()
         while (currentCoroutineContext().isActive) {
             delay(tickMs)
             val now = System.currentTimeMillis()
-            if (speaking || now - lastSpoken < gapMs) continue
+            if (speaking || now - lastSpoken < gapMs || now < cooldownUntil) continue
             val bmp = grabFrame() ?: continue
             val sig = signature(bmp)
             val prev = lastSig
@@ -233,13 +249,9 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
         }
     }
 
-    private fun systemBlocks(): JSONArray {
-        val a = JSONArray()
-        a.put(JSONObject().put("type", "text").put("text", basePrompt)
-            .put("cache_control", JSONObject().put("type", "ephemeral")))
+    private fun systemPromptText(): String {
         val extra = PROACTIVE + (if (notes.isNotBlank()) "\nSESSION NOTES FROM THE DRIVER (given before the race): $notes" else "")
-        a.put(JSONObject().put("type", "text").put("text", extra))
-        return a
+        return "$basePrompt\n\n$extra"
     }
 
     private fun selectHistory(): List<Entry> {
@@ -248,33 +260,36 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
         return (ticks + voice).sortedBy { it.idx }
     }
 
-    private fun textMsg(role: String, t: String) = JSONObject().put("role", role).put("content", t)
+    private fun textContent(role: String, t: String) =
+        JSONObject().put("role", role).put("parts", JSONArray().put(JSONObject().put("text", t)))
 
     private suspend fun ask(userText: String, bmp: Bitmap?, model: String, kind: Int) {
         mutex.withLock {
             try {
                 val reply = withContext(Dispatchers.IO) {
-                    val msgs = JSONArray()
-                    for (e in selectHistory()) { msgs.put(textMsg("user", e.user)); msgs.put(textMsg("assistant", e.reply)) }
-                    val content = JSONArray()
-                    if (bmp != null) content.put(
-                        JSONObject().put("type", "image").put("source",
-                            JSONObject().put("type", "base64").put("media_type", "image/jpeg").put("data", encode(bmp)))
+                    val contents = JSONArray()
+                    for (e in selectHistory()) {
+                        contents.put(textContent("user", e.user))
+                        contents.put(textContent("model", e.reply))
+                    }
+                    val parts = JSONArray()
+                    if (bmp != null) parts.put(
+                        JSONObject().put("inlineData", JSONObject().put("mimeType", "image/jpeg").put("data", encode(bmp)))
                     )
-                    content.put(JSONObject().put("type", "text").put("text", userText))
-                    msgs.put(JSONObject().put("role", "user").put("content", content))
-                    client.send(model, systemBlocks(), msgs).trim()
+                    parts.put(JSONObject().put("text", userText))
+                    contents.put(JSONObject().put("role", "user").put("parts", parts))
+                    client.send(model, systemPromptText(), contents).trim()
                 }
                 if (reply.isEmpty() || reply.uppercase(Locale.ROOT).startsWith("SILENT")) return@withLock
                 history.add(Entry(counter++, kind, userText.take(300), reply))
                 log("Engineer: $reply")
                 speak(reply)
             } catch (e: CancellationException) { throw e }
+            catch (e: RateLimitException) { cooldownUntil = System.currentTimeMillis() + 15000L; log("Rate limit hit; pausing 15s") }
             catch (e: Exception) { log("Error: ${e.message}") }
         }
     }
 
-    // ---------- voice out ----------
     override fun onInit(status: Int) {
         val t = tts ?: return
         if (status != TextToSpeech.SUCCESS) { log("TTS failed"); return }
@@ -284,10 +299,7 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
             .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
         t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(id: String?) {
-                speaking = true
-                if (!listenWhileSpeaking) main.post { recognizer?.cancel() }
-            }
+            override fun onStart(id: String?) { speaking = true; if (!listenWhileSpeaking) main.post { recognizer?.cancel() } }
             override fun onDone(id: String?) = finished()
             @Deprecated("Deprecated in Java") override fun onError(id: String?) = finished()
         })
@@ -299,7 +311,7 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
         lastSpoken = System.currentTimeMillis()
         main.post {
             val am = getSystemService(AudioManager::class.java)
-            audioFocus?.let { am.abandonAudioFocusRequest(it) }
+            audioFocus?.let { am.abandonAudioFocusRequest(it); audioFocus = null }
             maybeListen(300)
         }
     }
@@ -320,7 +332,6 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
         }
     }
 
-    // ---------- voice in ----------
     private fun maybeListen(delayMs: Long) {
         if (!voiceOn || stopped) return
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
@@ -338,17 +349,20 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
     }
 
     private val recListener = object : RecognitionListener {
-        override fun onBeginningOfSpeech() {
-            if (speaking) { tts?.stop(); speaking = false }   // driver interrupts: stop talking
-        }
+        override fun onBeginningOfSpeech() { if (speaking) { tts?.stop(); speaking = false } }
         override fun onResults(r: Bundle?) {
             val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
             if (t.isNotEmpty()) onDriverSpoke(t)
-            maybeListen(200)
+            maybeListen(300)
         }
         override fun onError(error: Int) {
             if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) return
-            maybeListen(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1500 else 400)
+            val backoff = when (error) {
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 2000L
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 1200L
+                else -> 800L
+            }
+            maybeListen(backoff)
         }
         override fun onReadyForSpeech(p: Bundle?) {}
         override fun onRmsChanged(v: Float) {}
@@ -367,7 +381,6 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
         }
     }
 
-    // ---------- notification / lifecycle ----------
     private fun createChannel() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Race engineer", NotificationManager.IMPORTANCE_LOW))
@@ -386,15 +399,10 @@ CLIENT MODE. You run inside an Android app that sends you a screen capture autom
     }
 
     override fun onDestroy() {
-        stopped = true
-        running = false
-        scope.cancel()
-        main.removeCallbacksAndMessages(null)
+        stopped = true; running = false; scope.cancel(); main.removeCallbacksAndMessages(null)
         recognizer?.destroy(); recognizer = null
         tts?.stop(); tts?.shutdown(); tts = null
-        vdisplay?.release()
-        reader?.close()
-        projection?.stop()
+        vdisplay?.release(); reader?.close(); projection?.stop()
         log("Stopped.")
         super.onDestroy()
     }
