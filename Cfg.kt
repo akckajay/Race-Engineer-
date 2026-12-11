@@ -10,4 +10,7 @@ object Cfg {
     const val GAP_SEC = "gap_sec"
     const val VOICE = "voice"
     const val LISTEN_SPEAK = "listen_speak"
+
+    const val DEFAULT_TICK_MODEL = "gemini-3.5-flash-lite"
+    const val DEFAULT_VOICE_MODEL = "gemini-4-hydrogen"
 }
