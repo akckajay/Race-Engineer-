@@ -13,7 +13,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
+
+      - name: Prepare Android project
+        run: |
+          git show 9a24a81f06d5e89839a98d1b04e5517ab4755c39:RaceEngineer.zip > /tmp/orig.zip
+          unzip -q -o /tmp/orig.zip -d .
+          rm -f /tmp/orig.zip RaceEngineer/app/src/main/java/com/raceengineer/ClaudeClient.kt
+          cp Cfg.kt EngineerService.kt GeminiClient.kt MainActivity.kt RaceEngineer/app/src/main/java/com/raceengineer/
+          cp build.gradle.kts RaceEngineer/app/build.gradle.kts
+          cp gradle.properties settings.gradle.kts RaceEngineer/
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
