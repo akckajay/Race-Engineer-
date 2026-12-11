@@ -1,20 +1,39 @@
 name: Build APK
-on: workflow_dispatch
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle & cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Debug APK
+        working-directory: RaceEngineer
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --parallel --build-cache
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
         with:
-          gradle-version: 8.7
-      - run: unzip RaceEngineer.zip
-      - run: cd RaceEngineer && gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: RaceEngineer-apk
+          name: RaceEngineer-debug-apk
           path: RaceEngineer/app/build/outputs/apk/debug/app-debug.apk
